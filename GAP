@@ -1,17 +1,19 @@
-We're testing the SafeShare app in UAT. Its Power Automate flow calls the SharePoint REST API on the site below, and SharePoint rejects every call with a 403, so the app can't check folder access.
+The problem: SharePoint rejects the service account's calls to this site with a 403, so the check can't run and every upload is blocked.
 
 Site: https://cibc.sharepoint.com/sites/UAT-PBB-ADS-Insights-SafeShare
-Call: GET _api/web/siteusers/getByEmail('<user>'), sent through the Power Automate SharePoint connector
+Call: GET _api/web/siteusers/getByEmail('<user>'), the first step of the check
 Error: 403 – System.UnauthorizedAccessException: Access denied due to Auth Context
 When: Mon 30 Nov 2026, 14:42:53 UTC
 Request ID (SPRequestGuid): 57f153a2-70d1-a000-5525-424a9ced9abd
 Client request ID: fb823142-1a60-400e-b8e9-69cea1999b34
-We've checked the request and it is well-formed. The error says the site has a Conditional Access authentication context on it, either set directly or through a sensitivity label. Power Automate connections can't meet an authentication context, because they refresh their tokens in the background and can't complete MFA or a device check. That means any flow calling this site will be refused, whatever SharePoint permissions the user has.
+The request is well-formed. The error says the site has a Conditional Access authentication context on it, either set directly or through a sensitivity label. A Power Automate connection can't meet an authentication context, because it refreshes its token in the background and can't complete MFA or a device check. So the service account is refused whatever permissions it has on the site.
 
 Could you please:
 
 Confirm whether this site has an authentication context or a sensitivity label that applies one (for example, Get-SPOSite <url> | fl ConditionalAccessPolicy, AuthenticationContextName, SensitivityLabel).
 If it does, tell us which of these is acceptable to you:
-remove the authentication context from this site, or change it to a label without one; or
-exclude a dedicated service account, which the flow would connect with, from the Conditional Access policy tied to that authentication context.
-Check whether the production SafeShare site is set up the same way, so we don't hit this again at go-live.
+exclude <bot account UPN> from the Conditional Access policy tied to that authentication context, and confirm that SharePoint then accepts the connector's calls; or
+remove the authentication context from this site, or change it to a label without one.
+Confirm that <bot account UPN> has the access it needs on the site:
+Enumerate Permissions, normally via site collection admin, so it can read users' effective permissions;
+Contribute on the destination libraries, so it can upload.
