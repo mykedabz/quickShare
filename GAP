@@ -1,19 +1,8 @@
-The problem: SharePoint rejects the service account's calls to this site with a 403, so the check can't run and every upload is blocked.
+Hey, thanks for checking the logs. Quick follow-up on SafeShare:
 
-Site: https://cibc.sharepoint.com/sites/UAT-PBB-ADS-Insights-SafeShare
-Call: GET _api/web/siteusers/getByEmail('<user>'), the first step of the check
-Error: 403 – System.UnauthorizedAccessException: Access denied due to Auth Context
-When: Mon 30 Nov 2026, 14:42:53 UTC
-Request ID (SPRequestGuid): 57f153a2-70d1-a000-5525-424a9ced9abd
-Client request ID: fb823142-1a60-400e-b8e9-69cea1999b34
-The request is well-formed. The error says the site has a Conditional Access authentication context on it, either set directly or through a sensitivity label. A Power Automate connection can't meet an authentication context, because it refreshes its token in the background and can't complete MFA or a device check. So the service account is refused whatever permissions it has on the site.
+I don't think we'd see a failed sign-in for this one. With a SharePoint authentication context, the bot's token request still succeeds; Entra just leaves out the auth-context claim if a policy isn't met. SharePoint then rejects the call with "Access denied due to Auth Context". So the block only shows up on the SharePoint side.
 
-Could you please:
+Could you take another look at these?
 
-Confirm whether this site has an authentication context or a sensitivity label that applies one (for example, Get-SPOSite <url> | fl ConditionalAccessPolicy, AuthenticationContextName, SensitivityLabel).
-If it does, tell us which of these is acceptable to you:
-exclude <bot account UPN> from the Conditional Access policy tied to that authentication context, and confirm that SharePoint then accepts the connector's calls; or
-remove the authentication context from this site, or change it to a label without one.
-Confirm that <bot account UPN> has the access it needs on the site:
-Enumerate Permissions, normally via site collection admin, so it can read users' effective permissions;
-Contribute on the destination libraries, so it can upload.
+The bot's non-interactive sign-ins (<bot account UPN>) to Office 365 SharePoint Online around 30 Nov, 14:42 UTC, filtered on success. On the Conditional Access tab, which policies show as applied or not satisfied?
+Every CA policy that targets the authentication context on the SafeShare UAT site. Is the bot excluded from all of them? Flows run from Microsoft's datacenters, not a managed device, so any device or location condition will never pass.
