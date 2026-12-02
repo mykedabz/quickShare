@@ -1,13 +1,21 @@
-(async () => {
-  const roles = Xrm.Utility.getGlobalContext().userSettings.roles.get().map(r => r.name);
-  console.log("My roles:", roles);
-  console.log("Rule loaded:", typeof edm_srotracker !== "undefined" && typeof edm_srotracker.EnableForRrtAdmin === "function");
-  if (typeof edm_srotracker !== "undefined" && edm_srotracker.EnableForRrtAdmin) console.log("Rule says show:", edm_srotracker.EnableForRrtAdmin());
-  const r = await fetch(Xrm.Utility.getGlobalContext().getClientUrl() +
-    "/api/data/v9.2/RetrieveEntityRibbon(EntityName='edm_srotracker',RibbonLocationFilter=Microsoft.Dynamics.CRM.RibbonLocationFilters'HomepageGrid')",
-    { headers: { Accept: "application/json" } });
-  const b = Uint8Array.from(atob((await r.json()).CompressedEntityXml), c => c.charCodeAt(0));
-  const start = 30 + (b[26] | b[27] << 8) + (b[28] | b[29] << 8);
-  const xml = await new Response(new Blob([b.slice(start)]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).text();
-  console.log("List ribbon has the admin rule:", xml.includes("RrtAdmin.EnableRule"));
-})();
+try {
+  var ctx = Xrm.Utility.getGlobalContext();
+  var roles = [];
+  ctx.userSettings.roles.forEach(function (r) { roles.push(r.name); });
+  console.warn("1. My roles: " + roles.join(" | "));
+  var loaded = typeof edm_srotracker !== "undefined" && typeof edm_srotracker.EnableForRrtAdmin === "function";
+  console.warn("2. Rule loaded in this window: " + loaded + (loaded ? " / says show: " + edm_srotracker.EnableForRrtAdmin() : ""));
+  console.warn("3. Fetching the list ribbon from the server (can take 1-2 min)...");
+  fetch(ctx.getClientUrl() + "/api/data/v9.2/RetrieveEntityRibbon(EntityName='edm_srotracker',RibbonLocationFilter=Microsoft.Dynamics.CRM.RibbonLocationFilters'HomepageGrid')",
+        { headers: { Accept: "application/json" } })
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      var b = Uint8Array.from(atob(j.CompressedEntityXml), function (c) { return c.charCodeAt(0); });
+      var start = 30 + (b[26] | b[27] << 8) + (b[28] | b[29] << 8);
+      return new Response(new Blob([b.slice(start)]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).text();
+    })
+    .then(function (xml) { console.warn("4. List ribbon has the admin rule: " + xml.includes("RrtAdmin.EnableRule")); })
+    .catch(function (e) { console.error("4. Ribbon check failed:", e); });
+} catch (e) {
+  console.error("Script failed:", e);
+}
