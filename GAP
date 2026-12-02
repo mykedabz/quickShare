@@ -1,12 +1,13 @@
-Update on the SafeShare UAT access issue
-
-Here's what we've done so far. The app's access check still fails at its first SharePoint call with 403 – Access denied due to Auth Context, which comes from SharePoint, not from the flow. The flow has been set since deployment to call SharePoint through the bot account's connection (sys_PP_TM71399DA01_u). The bot has been excluded from CA#215a and CA#215c. Its sign-ins to SharePoint Online succeed. That's expected: an unmet authentication context doesn't show as a failed sign-in, only as SharePoint's 403. I also re-signed the bot's SharePoint connection to force a fresh token, and several testers have retried since the exemption. Every attempt fails with the same error.
-
-On the Power Platform side, the flow and its connection are set up as designed, so I don't expect the fix to be there. To rule the flow out completely, I'll run it against a CIBC site with no sensitivity label.
-
-From your side, it would help to have:
-
-the full Get-SPOSite output for the UAT site, to see which authentication context and label it uses (SharePoint admin);
-a list of all CA policies that target that authentication context, including CA#215b if it does, with the bot excluded from each (Entra/Azure admin);
-the Conditional Access tab of a bot sign-in taken after the exemption (Entra/Azure admin).
-If the exemption can't make this work, the fallback is to remove the authentication context from this site, or move the SafeShare destination to a site without one (SharePoint admin, with CIBC security).
+(async () => {
+  const roles = Xrm.Utility.getGlobalContext().userSettings.roles.get().map(r => r.name);
+  console.log("My roles:", roles);
+  console.log("Rule loaded:", typeof edm_srotracker !== "undefined" && typeof edm_srotracker.EnableForRrtAdmin === "function");
+  if (typeof edm_srotracker !== "undefined" && edm_srotracker.EnableForRrtAdmin) console.log("Rule says show:", edm_srotracker.EnableForRrtAdmin());
+  const r = await fetch(Xrm.Utility.getGlobalContext().getClientUrl() +
+    "/api/data/v9.2/RetrieveEntityRibbon(EntityName='edm_srotracker',RibbonLocationFilter=Microsoft.Dynamics.CRM.RibbonLocationFilters'HomepageGrid')",
+    { headers: { Accept: "application/json" } });
+  const b = Uint8Array.from(atob((await r.json()).CompressedEntityXml), c => c.charCodeAt(0));
+  const start = 30 + (b[26] | b[27] << 8) + (b[28] | b[29] << 8);
+  const xml = await new Response(new Blob([b.slice(start)]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).text();
+  console.log("List ribbon has the admin rule:", xml.includes("RrtAdmin.EnableRule"));
+})();
