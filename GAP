@@ -1,21 +1,43 @@
-try {
-  var ctx = Xrm.Utility.getGlobalContext();
-  var roles = [];
-  ctx.userSettings.roles.forEach(function (r) { roles.push(r.name); });
-  console.warn("1. My roles: " + roles.join(" | "));
-  var loaded = typeof edm_srotracker !== "undefined" && typeof edm_srotracker.EnableForRrtAdmin === "function";
-  console.warn("2. Rule loaded in this window: " + loaded + (loaded ? " / says show: " + edm_srotracker.EnableForRrtAdmin() : ""));
-  console.warn("3. Fetching the list ribbon from the server (can take 1-2 min)...");
-  fetch(ctx.getClientUrl() + "/api/data/v9.2/RetrieveEntityRibbon(EntityName='edm_srotracker',RibbonLocationFilter=Microsoft.Dynamics.CRM.RibbonLocationFilters'HomepageGrid')",
-        { headers: { Accept: "application/json" } })
-    .then(function (r) { return r.json(); })
-    .then(function (j) {
-      var b = Uint8Array.from(atob(j.CompressedEntityXml), function (c) { return c.charCodeAt(0); });
-      var start = 30 + (b[26] | b[27] << 8) + (b[28] | b[29] << 8);
-      return new Response(new Blob([b.slice(start)]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).text();
-    })
-    .then(function (xml) { console.warn("4. List ribbon has the admin rule: " + xml.includes("RrtAdmin.EnableRule")); })
-    .catch(function (e) { console.error("4. Ribbon check failed:", e); });
-} catch (e) {
-  console.error("Script failed:", e);
-}
+Title: Power Automate SharePoint connector gets 403 "Access denied due to Auth Context" on a site with an authentication context; service account excluded from all related CA policies
+
+Summary
+
+A Power Automate cloud flow calls the SharePoint REST API through the SharePoint Online connector's "Send an HTTP request to SharePoint" action, using a dedicated service account's connection. Every call to one site fails with:
+
+
+403 – System.UnauthorizedAccessException (-2147024891)
+"Access denied due to Auth Context."
+The site is classified as a "Secure" site, and our Entra team says the AC3 "Confidential High" authentication context applies to it. The service account is excluded from, or passes, all three Conditional Access policies tied to that authentication context. Its sign-ins to SharePoint Online all succeed with no Conditional Access failures, but SharePoint still rejects every call. The same flow works on a SharePoint site without an authentication context, in another tenant.
+
+Environment
+
+Item	Value
+Tenant ID	222fcaf7-15d0-455f-97e1-8fda2eaad539
+Power Platform environment ID	0d8acf83-a3d0-ed23-b7c4-6810d6134cf1
+Site	https://cibc.sharepoint.com/sites/UAT-PBB-ADS-Insights-SafeShare
+Service account	sys_PP_TM71399DA01_u@cibc.com (object ID 9a2a465e-01bb-4897-8276-7a787388418d)
+Connector	SharePoint Online (shared_sharepointonline), action HttpRequest
+Flow setup	Instant flow triggered from a Power Apps canvas app. Run-only users are set to use the service account's SharePoint connection.
+A failing request
+
+Call: GET https://cibc.sharepoint.com/sites/UAT-PBB-ADS-Insights-SafeShare/_api/web/siteusers/getByEmail('<user>')?$select=LoginName
+Time: 30 Nov 2026, 14:42:53 UTC
+SPRequestGuid / x-ms-request-id: 57f153a2-70d1-a000-5525-424a9ced9abd
+Client request ID: fb823142-1a60-400e-b8e9-69cea1999b34
+The same error has happened on every attempt since, including after all the changes below.
+The flow then calls GetFolderByServerRelativeUrl(...)/ListItemAllFields and getUserEffectivePermissions on the same site, and uploads files there. We expect all of these to be blocked the same way.
+
+What we've tried
+
+Checked the request. It is well-formed, and the response carries SharePoint's own request ID, so SharePoint received it and refused it. The error text points at the authentication context, not at permissions.
+Excluded the service account from Conditional Access. The site's AC3 authentication context has three policies: 215a (block non-compliant devices), 215b (block untrusted locations) and 215c (require MFA). The service account was excluded from 215a and 215c. Its sign-in IP, 130.41.191.135, is a trusted named location, so it meets 215b.
+Reviewed the Entra sign-in logs. The service account's non-interactive sign-ins to Office 365 SharePoint Online, through the App Service application, succeed about every hour. They show single-factor authentication, CAE "No", and no Conditional Access failures.
+Re-signed the service account's SharePoint connection to force a new token after the exclusions. No change.
+Had several users retest after the exclusions. All got the same 403.
+Confirmed the flow uses the service account's connection, through the run-only user connection setting. The app user's own connection isn't used.
+Questions
+
+On a SharePoint site with a Conditional Access authentication context, can a delegated Power Automate SharePoint connector connection pass that check? If so, what is still missing in our setup, given the account is excluded from or passes every policy tied to the context?
+If not, is this a known limitation? SharePoint's docs say apps must handle a claims challenge, and the connector can't.
+What is Microsoft's supported way for a Power Automate flow to read permissions on, and upload files to, a site with an authentication context? For example, would app-only access (an Entra app with Sites.Selected and a certificate, through the HTTP action) be supported, and does BlockAppAccessWithAuthenticationContext affect it?
+Can you check the SharePoint logs for the request ID above and confirm which condition caused the denial?
