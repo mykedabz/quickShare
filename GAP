@@ -1,35 +1,42 @@
-var API = "/api/data/v9.2/";
+var API = Xrm.Utility.getGlobalContext().getClientUrl() + "/api/data/v9.2/";
+var HDR = { Accept: "application/json", "OData-Version": "4.0", "OData-MaxVersion": "4.0" };
 var get = async function (path) {
-  var r = await fetch(API + path, { credentials: "include", headers: { Accept: "application/json" } });
+  var r = await fetch(API + path, { credentials: "include", headers: HDR });
   if (!r.ok) throw new Error(r.status + " " + path + ": " + (await r.text()).slice(0, 300));
   return r.json();
 };
-var people = {};
-var note = async function (id, why) {
-  if (!id) return;
-  if (!people[id]) {
-    var u = await get("systemusers(" + id + ")?$select=fullname,internalemailaddress,isdisabled&$expand=teammembership_association($select=name),systemuserroles_association($select=name)");
-    var has = u.teammembership_association.some(function (t) { return /BasicUser/i.test(t.name); }) || u.systemuserroles_association.length > 0;
-    people[id] = { Name: u.fullname, Email: u.internalemailaddress, HasAccess: has, Disabled: !!u.isdisabled, On: [] };
-  }
-  if (people[id].On.indexOf(why) === -1) people[id].On.push(why);
+var call = async function (path) {
+  var r = await fetch(API + path, { credentials: "include", headers: HDR });
+  return r.ok ? String(r.status) : r.status + " " + (await r.text()).slice(0, 120);
 };
+var hasAccess = async function (id) {
+  var u = await get("systemusers(" + id + ")?$select=fullname,azureactivedirectoryobjectid&$expand=teammembership_association($select=name),systemuserroles_association($select=name)");
+  u.ok = u.teammembership_association.some(function (t) { return /BasicUser/i.test(t.name); }) || u.systemuserroles_association.length > 0;
+  return u;
+};
+var out = [];
 try {
-  var crs = (await get("edm_srochangerequests?$select=edm_srochangerequestname,_edm_parentsrotracker_value,_edm_executive_value,_edm_recordowner_value&$filter=statuscode eq 1 and edm_approvalrequired eq false and edm_approvaloutcome eq null&$orderby=createdon asc")).value;
+  var crs = (await get("edm_srochangerequests?$select=edm_srochangerequestname,_edm_parentsrotracker_value,_edm_executive_value,_edm_recordowner_value&$filter=statuscode eq 1 and edm_approvalrequired eq false and edm_approvaloutcome eq null")).value;
+  var targets = {};
   for (var cr of crs) {
     var t = cr._edm_parentsrotracker_value ? await get("edm_srotrackers(" + cr._edm_parentsrotracker_value + ")?$select=_edm_executive_value,_edm_recordowner_value") : {};
-    var n = cr.edm_srochangerequestname;
-    await note(t._edm_executive_value, n + " (Executive)");
-    await note(t._edm_recordowner_value, n + " (Record Owner)");
-    if (cr._edm_executive_value !== t._edm_executive_value) await note(cr._edm_executive_value, n + " (new Executive)");
-    if (cr._edm_recordowner_value !== t._edm_recordowner_value) await note(cr._edm_recordowner_value, n + " (new Record Owner)");
+    [t._edm_executive_value, t._edm_recordowner_value, cr._edm_executive_value, cr._edm_recordowner_value].forEach(function (id) {
+      if (id && !targets[id]) targets[id] = cr.edm_srochangerequestid;
+    });
   }
-  var all = Object.keys(people).map(function (k) { var p = people[k]; return { Name: p.Name, Email: p.Email, Access: p.HasAccess ? "has access" : "NO ACCESS", Disabled: p.Disabled ? "DISABLED" : "", Requests: p.On.join(", ") }; });
-  var todo = all.filter(function (p) { return p.Access === "NO ACCESS"; });
-  console.warn("Stuck requests: " + crs.length + ". People to run Check access for: " + todo.length + " (of " + all.length + " named).");
-  console.table(todo);
-  console.warn("Everyone named on the stuck requests, for reference:");
-  console.table(all);
+  for (var id in targets) {
+    var u = await hasAccess(id);
+    if (u.ok) continue;
+    var crId = targets[id];
+    var s = [
+      "PrincipalAccess " + await call("systemusers(" + id + ")/Microsoft.Dynamics.CRM.RetrievePrincipalAccess(Target=@t)?@t=" + encodeURIComponent(JSON.stringify({ "@odata.id": "edm_srochangerequests(" + crId + ")" }))),
+      "AccessOrigin " + await call("RetrieveAccessOrigin(ObjectId=@o,LogicalName=@l,PrincipalId=@p)?@o=" + crId + "&@l=" + encodeURIComponent("'edm_srochangerequest'") + "&@p=" + id),
+      "AadUserRoles " + (u.azureactivedirectoryobjectid ? await call("RetrieveAadUserRoles(DirectoryObjectId=@d)?@d=" + u.azureactivedirectoryobjectid) : "skipped, no Entra id"),
+      "UserPrivileges " + await call("systemusers(" + id + ")/Microsoft.Dynamics.CRM.RetrieveUserPrivileges")
+    ];
+    out.push(u.fullname + ": " + s.join(", "));
+  }
+  ["Checked " + out.length + " people without access. Wait 10 minutes, then run the Check access list script again."].concat(out);
 } catch (e) {
-  console.error("Script failed: " + e.message);
+  "Script failed: " + e.message;
 }
