@@ -1,7 +1,54 @@
-https://cibc.sharepoint.com/sites/UAT-PBB-ADS-Insights-SafeShare/_api/web/getusereffectivepermissions(@u)?@u='i%3A0%23.f%7Cmembership%7Cfloyd.fernandes%40cibc.com'
+// Stuck RRT change requests: Submitted, Approval Required = No, no outcome. Read-only (GET only).
+// Paste into the browser console on any EDM Tools page.
+(async () => {
+  const API = (typeof BASE !== "undefined" ? BASE : "") + "/api/data/v9.2/";
+  const H = { Accept: "application/json", "OData-Version": "4.0", "OData-MaxVersion": "4.0",
+    Prefer: 'odata.include-annotations="OData.Community.Display.V1.FormattedValue"' };
+  const FV = "@OData.Community.Display.V1.FormattedValue";
+  const get = async (path) => {
+    const r = await fetch(API + path, { credentials: "include", headers: typeof AUTH !== "undefined" ? Object.assign({}, H, AUTH) : H });
+    if (!r.ok) throw new Error(r.status + " " + path + ": " + (await r.text()).slice(0, 300));
+    return r.json();
+  };
 
+  const crs = (await get("edm_srochangerequests?$select=edm_srochangerequestname,edm_requesttype,createdon,_createdby_value,_ownerid_value," +
+    "_edm_parentsrotracker_value,_edm_executive_value,_edm_recordowner_value,_edm_resolvedapprover_value" +
+    "&$filter=statuscode eq 1 and edm_approvalrequired eq false and edm_approvaloutcome eq null&$orderby=createdon asc")).value;
+  console.warn("Stuck change requests: " + crs.length);
 
-https://cibc.sharepoint.com/sites/UAT-PBB-ADS-Insights-SafeShare/_api/web/GetList('/sites/UAT-PBB-ADS-Insights-SafeShare/<Library>')/getusereffectivepermissions(@u)?@u='i%3A0%23.f%7Cmembership%7Cfloyd.fernandes%40cibc.com'
+  const users = {};
+  const access = async (id) => {
+    if (!id) return "";
+    if (!users[id]) {
+      const u = await get("systemusers(" + id + ")?$select=fullname,internalemailaddress,isdisabled" +
+        "&$expand=teammembership_association($select=name),systemuserroles_association($select=name)");
+      const teams = u.teammembership_association.map(t => t.name).filter(n => /BasicUser/i.test(n));
+      const roles = u.systemuserroles_association.map(r => r.name);
+      users[id] = u.fullname + (u.isdisabled ? " [DISABLED]" : "") + " - " +
+        (teams.length || roles.length ? "HAS ACCESS (" + teams.concat(roles).join(", ") + ")" : "NO ACCESS (not in BasicUser team, no roles)");
+    }
+    return users[id];
+  };
 
-
-https://cibc.sharepoint.com/sites/UAT-PBB-ADS-Insights-SafeShare/_api/web/GetFolderByServerRelativeUrl('/sites/UAT-PBB-ADS-Insights-SafeShare/<Library>/<Folder>')/ListItemAllFields/getusereffectivepermissions(@u)?@u='i%3A0%23.f%7Cmembership%7Cfloyd.fernandes%40cibc.com'
+  const rows = [];
+  for (const cr of crs) {
+    const t = cr._edm_parentsrotracker_value ? await get("edm_srotrackers(" + cr._edm_parentsrotracker_value + ")" +
+      "?$select=edm_srotrackername,statuscode,_edm_executive_value,_edm_recordowner_value") : {};
+    rows.push({
+      CR: cr.edm_srochangerequestname,
+      Type: cr["edm_requesttype" + FV],
+      Created: cr["createdon" + FV],
+      CreatedBy: cr["_createdby_value" + FV],
+      Owner: cr["_ownerid_value" + FV],
+      Tracker: (t.edm_srotrackername || "") + " (" + (t["statuscode" + FV] || "?") + ")",
+      TrackerExecutive: await access(t._edm_executive_value),
+      TrackerRecordOwner: await access(t._edm_recordowner_value),
+      ProposedExecutive: cr._edm_executive_value !== t._edm_executive_value ? await access(cr._edm_executive_value) : "(no change)",
+      ProposedRecordOwner: cr._edm_recordowner_value !== t._edm_recordowner_value ? await access(cr._edm_recordowner_value) : "(no change)",
+      Id: cr.edm_srochangerequestid
+    });
+  }
+  console.table(rows);
+  if (typeof copy === "function") { copy(JSON.stringify(rows, null, 1)); console.warn("Copied to clipboard - paste it to Claude."); }
+  return rows;
+})().catch(e => console.error("Script failed: " + e.message));
