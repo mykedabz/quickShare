@@ -1,6 +1,8 @@
 // Remove someone who left the company from every DRR.
 //
-// What it does, for the person in EMAIL:
+// Finds them by GUID, because someone who left may no longer be in the User table.
+//
+// What it does, for the person in USER_ID:
 //   1. Deletes their DRR stakeholder rows, all roles (same as the Delete button, but for every DRR at once).
 //   2. Clears them from Spoke Segment Lead / Spoke Segment Lead Delegate on the Spoke Segment table.
 //   3. Takes their name and email out of the role text columns on the DRR.
@@ -8,12 +10,14 @@
 //   - DRRs where they're the only Data Owner, Data Steward or (TMA) Data Custodian. Change the person on the DRR.
 //   - Spokes where they're the DGL or EDS, and Spoke Delegate rows.
 //
-// How to run: open any EDM Tools page, F12 > Console, set EMAIL, paste, Enter.
+// How to run: open any EDM Tools page, F12 > Console, set the values below, paste, Enter.
 //   APPLY = false  only lists what would change. Run this first.
 //   APPLY = true   asks to confirm, downloads a CSV of the list (keep it out of the repo), then makes the changes.
 // Deleted rows can't be restored. Safe to run again: it only picks up what's left.
 
-var EMAIL = "first.last@cibc.com";
+var USER_ID = "00000000-0000-0000-0000-000000000000"; // the GUID in the Stakeholder field (or their Entra object id)
+var EMAIL = ""; // their old email and full name, to clean the text fields. Optional, but without them
+var FULL_NAME = ""; // text left behind with no link to the person can't be found
 var APPLY = false;
 
 var API = Xrm.Utility.getGlobalContext().getClientUrl() + "/api/data/v9.2/";
@@ -52,26 +56,31 @@ var isRequired = function (role, drr) {
 
 var plan = [];
 try {
-  var users = await list("systemusers?$select=fullname,internalemailaddress,isdisabled&$filter=internalemailaddress eq " + q(EMAIL) + " or domainname eq " + q(EMAIL));
-  if (!users.length) throw new Error("No user found with the email " + EMAIL);
-  console.warn("Person: " + users.map(function (u) { return u.fullname + " <" + u.internalemailaddress + ">" + (u.isdisabled ? " (disabled)" : " (STILL ENABLED)"); }).join(", "));
-  var ids = users.map(function (u) { return u.systemuserid; });
+  USER_ID = USER_ID.trim().replace(/[{}]/g, "").toLowerCase();
+  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(USER_ID) || /^[0-]+$/.test(USER_ID)) throw new Error("Set USER_ID to the person's GUID");
+  // The user record is a bonus: everything below works without it
+  var users = await list("systemusers?$select=fullname,internalemailaddress,isdisabled&$filter=systemuserid eq " + USER_ID + " or azureactivedirectoryobjectid eq " + USER_ID);
+  console.warn(users.length ? "User record: " + users.map(function (u) { return u.fullname + " <" + u.internalemailaddress + ">" + (u.isdisabled ? " (disabled)" : " (STILL ENABLED)"); }).join(", ")
+    : "No user record for this GUID. Searching by the GUID itself.");
+  var ids = [USER_ID].concat(users.map(function (u) { return u.systemuserid; })).filter(function (x, i, all) { return all.indexOf(x) === i; });
   var isPerson = function (field) { return "(" + ids.map(function (id) { return field + " eq " + id; }).join(" or ") + ")"; };
-  var emails = [EMAIL].concat(users.map(function (u) { return u.internalemailaddress; }));
-  var names = users.map(function (u) { return u.fullname; });
+  var emails = [EMAIL].concat(users.map(function (u) { return u.internalemailaddress; })).filter(Boolean);
+  var names = [FULL_NAME].concat(users.map(function (u) { return u.fullname; })).filter(Boolean);
   var isEmail = function (v) { return emails.some(function (e) { return same(e, v); }); };
   var isName = function (v) { return names.some(function (n) { return same(n, v); }); };
 
-  // 1. Stakeholder rows: the person field, or rows with an empty person field and their email in the text field
+  // 1. Stakeholder rows: the person field, or rows with an empty person field and their email (or only their name) in the text fields
   var keepText = {}; // DRR + role where the person stays for now
-  var rows = await list("edm_drrstakeholders?$select=edm_role,edm_stakeholderemail,statecode,_edm_systemuser_value,_edm_applicationrepository_value" +
+  var rows = await list("edm_drrstakeholders?$select=edm_role,edm_stakeholdername,edm_stakeholderemail,statecode,_edm_systemuser_value,_edm_applicationrepository_value" +
     "&$expand=edm_ApplicationRepository($select=edm_drrnumber,edm_governancestatus,_edm_applicationtype_value)" +
-    "&$filter=" + isPerson("_edm_systemuser_value") + " or (_edm_systemuser_value eq null and edm_stakeholderemail eq " + q(EMAIL) + ")");
+    "&$filter=" + isPerson("_edm_systemuser_value") +
+    (EMAIL ? " or (_edm_systemuser_value eq null and edm_stakeholderemail eq " + q(EMAIL) + ")" : "") +
+    (FULL_NAME ? " or (_edm_systemuser_value eq null and edm_stakeholderemail eq null and edm_stakeholdername eq " + q(FULL_NAME) + ")" : ""));
   for (var s of rows) {
     var drr = s.edm_ApplicationRepository, drrId = s._edm_applicationrepository_value;
     var item = {
       Action: "Delete", Where: "DRR Stakeholder", Record: ((drr && drr.edm_drrnumber) || "(no DRR)") + " " + (s["_edm_applicationrepository_value" + FV] || ""),
-      Detail: s["edm_role" + FV] || "", Result: "", key: drrId + s.edm_role, method: "DELETE", url: API + "edm_drrstakeholders(" + s.edm_drrstakeholderid + ")"
+      Detail: (s["edm_role" + FV] || "") + ", text: " + (s.edm_stakeholdername || s.edm_stakeholderemail || "(empty)"), Result: "", key: drrId + s.edm_role, method: "DELETE", url: API + "edm_drrstakeholders(" + s.edm_drrstakeholderid + ")"
     };
     if (s.statecode === 0 && s._edm_systemuser_value && isRequired(s.edm_role, drr)) {
       var holders = await list("edm_drrstakeholders?$select=_edm_systemuser_value&$filter=_edm_applicationrepository_value eq " + drrId +
@@ -81,6 +90,8 @@ try {
       }
     }
     plan.push(item);
+    var shown = s["_edm_systemuser_value" + FV]; // the name on the link itself
+    if (shown && !isName(shown)) names.push(shown);
   }
 
   // 2. Spoke Segment lookups
@@ -103,15 +114,19 @@ try {
 
   // 3. DRR text columns ("A | B"). The flows do this too after a delete; this also covers leftovers and flows that are off.
   var split = function (v) { return String(v || "").split("|").map(function (x) { return x.trim(); }).filter(Boolean); };
-  for (var role of Object.keys(ROLE_COLUMNS)) {
+  if (!EMAIL || !FULL_NAME) console.warn("EMAIL or FULL_NAME is empty, so some leftover text may be missed.");
+  for (var role of emails.length || names.length ? Object.keys(ROLE_COLUMNS) : []) {
     var col = ROLE_COLUMNS[role], mail = col + "email";
     var hits = await list("edm_applicationrepositories?$select=edm_drrnumber,edm_dataassetname," + col + "," + mail + "&$filter=" +
       emails.map(function (e) { return "contains(" + mail + "," + q(e) + ")"; }).concat(names.map(function (n) { return "contains(" + col + "," + q(n) + ")"; })).join(" or "));
     for (var d of hits) {
       var mails = split(d[mail]), people = split(d[col]);
       var mailsLeft = mails.filter(function (m) { return !isEmail(m); });
-      if (mailsLeft.length === mails.length && mails.length) continue; // same name, different person
       var at = people.findIndex(isName);
+      if (mailsLeft.length === mails.length && mails.length) { // the name is there but not the email: could be someone else
+        if (at >= 0) plan.push({ Action: "Check by hand", Where: "DRR text columns", Record: d.edm_drrnumber + " " + (d.edm_dataassetname || ""), Detail: col + ": same name, email is " + d[mail], Result: "" });
+        continue;
+      }
       var peopleLeft = people.filter(function (_, i) { return i !== at; });
       if (mailsLeft.length === mails.length && at < 0) continue;
       if (keepText[d.edm_applicationrepositoryid + role]) continue;
@@ -133,7 +148,7 @@ try {
     console.warn("DRY RUN, nothing changed. Would " + summary + ". To handle by hand: " + byHand + ". Set APPLY = true to do it.");
   } else if (!todo.length) {
     console.warn("Nothing to change. To handle by hand: " + byHand + ".");
-  } else if (!confirm("On " + location.hostname + ", for " + names.join(", ") + ":\n\n" + summary + ".\n\nDeleted rows can't be restored. Continue?")) {
+  } else if (!confirm("On " + location.hostname + ", for " + (names.join(", ") || USER_ID) + ":\n\n" + summary + ".\n\nDeleted rows can't be restored. Continue?")) {
     console.warn("Cancelled, nothing changed.");
   } else {
     var esc = function (v) { return '"' + String(v == null ? "" : v).replace(/"/g, '""') + '"'; };
