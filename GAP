@@ -1,42 +1,98 @@
-var API = Xrm.Utility.getGlobalContext().getClientUrl() + "/api/data/v9.2/";
-var HDR = { Accept: "application/json", "OData-Version": "4.0", "OData-MaxVersion": "4.0" };
-var get = async function (path) {
-  var r = await fetch(API + path, { credentials: "include", headers: HDR });
-  if (!r.ok) throw new Error(r.status + " " + path + ": " + (await r.text()).slice(0, 300));
-  return r.json();
-};
-var call = async function (path) {
-  var r = await fetch(API + path, { credentials: "include", headers: HDR });
-  return r.ok ? String(r.status) : r.status + " " + (await r.text()).slice(0, 120);
-};
-var hasAccess = async function (id) {
-  var u = await get("systemusers(" + id + ")?$select=fullname,azureactivedirectoryobjectid&$expand=teammembership_association($select=name),systemuserroles_association($select=name)");
-  u.ok = u.teammembership_association.some(function (t) { return /BasicUser/i.test(t.name); }) || u.systemuserroles_association.length > 0;
-  return u;
-};
-var out = [];
-try {
-  var crs = (await get("edm_srochangerequests?$select=edm_srochangerequestname,_edm_parentsrotracker_value,_edm_executive_value,_edm_recordowner_value&$filter=statuscode eq 1 and edm_approvalrequired eq false and edm_approvaloutcome eq null")).value;
-  var targets = {};
-  for (var cr of crs) {
-    var t = cr._edm_parentsrotracker_value ? await get("edm_srotrackers(" + cr._edm_parentsrotracker_value + ")?$select=_edm_executive_value,_edm_recordowner_value") : {};
-    [t._edm_executive_value, t._edm_recordowner_value, cr._edm_executive_value, cr._edm_recordowner_value].forEach(function (id) {
-      if (id && !targets[id]) targets[id] = cr.edm_srochangerequestid;
-    });
+/*
+ * Find people who hold more than one role on the same DRR. Read-only: GET requests only.
+ *
+ * Why: we're moving to "one role per person per DRR", enforced by an alternate key on
+ * DRR + user. The key can't be created while duplicates exist, so this lists them first.
+ *
+ * 1. Open https://<org>.crm3.dynamics.com/main.aspx (any page on the org's own domain), signed in.
+ * 2. F12 > Console, paste this whole file, press Enter.
+ * 3. A summary and a table print in the console, and
+ *    drr-duplicate-person-roles-<org>-<date>.csv downloads (names and emails: keep it out of the repo).
+ *
+ * Needs only Read on DRR Stakeholder, DRR and User. Rows with no user (placeholders) are skipped,
+ * because the key doesn't apply to them. Inactive rows are included, because the key does.
+ */
+(async () => {
+  const API = '/api/data/v9.2/';
+  const FV = '@OData.Community.Display.V1.FormattedValue';
+
+  async function get(path) {
+    const out = [];
+    let url = API + path;
+    while (url) {
+      const r = await fetch(url, {
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          'OData-Version': '4.0',
+          'OData-MaxVersion': '4.0',
+          Prefer: 'odata.maxpagesize=5000,odata.include-annotations="OData.Community.Display.V1.FormattedValue"',
+        },
+      });
+      if (!r.ok) throw new Error(`${r.status} ${url}: ${(await r.text()).slice(0, 300)}`);
+      const j = await r.json();
+      out.push(...j.value);
+      url = j['@odata.nextLink'];
+    }
+    return out;
   }
-  for (var id in targets) {
-    var u = await hasAccess(id);
-    if (u.ok) continue;
-    var crId = targets[id];
-    var s = [
-      "PrincipalAccess " + await call("systemusers(" + id + ")/Microsoft.Dynamics.CRM.RetrievePrincipalAccess(Target=@t)?@t=" + encodeURIComponent(JSON.stringify({ "@odata.id": "edm_srochangerequests(" + crId + ")" }))),
-      "AccessOrigin " + await call("RetrieveAccessOrigin(ObjectId=@o,LogicalName=@l,PrincipalId=@p)?@o=" + crId + "&@l=" + encodeURIComponent("'edm_srochangerequest'") + "&@p=" + id),
-      "AadUserRoles " + (u.azureactivedirectoryobjectid ? await call("RetrieveAadUserRoles(DirectoryObjectId=@d)?@d=" + u.azureactivedirectoryobjectid) : "skipped, no Entra id"),
-      "UserPrivileges " + await call("systemusers(" + id + ")/Microsoft.Dynamics.CRM.RetrieveUserPrivileges")
-    ];
-    out.push(u.fullname + ": " + s.join(", "));
+
+  const rows = await get(
+    'edm_drrstakeholders' +
+      '?$select=edm_drrstakeholderid,_edm_applicationrepository_value,_edm_systemuser_value,edm_role,statecode' +
+      '&$filter=_edm_systemuser_value ne null' +
+      '&$expand=edm_ApplicationRepository($select=edm_drrnumber),edm_SystemUser($select=internalemailaddress)'
+  );
+
+  // Group by DRR + user; keep pairs with more than one row
+  const groups = new Map();
+  for (const s of rows) {
+    const drrId = s._edm_applicationrepository_value;
+    if (!drrId) continue;
+    const key = drrId + '|' + s._edm_systemuser_value;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
   }
-  ["Checked " + out.length + " people without access. Wait 10 minutes, then run the Check access list script again."].concat(out);
-} catch (e) {
-  "Script failed: " + e.message;
-}
+
+  const dupes = [...groups.values()]
+    .filter((g) => g.length > 1)
+    .map((g) => {
+      const s = g[0];
+      const drrId = s._edm_applicationrepository_value;
+      return {
+        'DRR number': (s.edm_ApplicationRepository && s.edm_ApplicationRepository.edm_drrnumber) || '',
+        'DRR name': s['_edm_applicationrepository_value' + FV] || '',
+        Person: s['_edm_systemuser_value' + FV] || '',
+        Email: (s.edm_SystemUser && s.edm_SystemUser.internalemailaddress) || '',
+        Roles: g.map((x) => x['edm_role' + FV] || x.edm_role).join(', '),
+        Rows: g.length,
+        'Inactive rows': g.filter((x) => x.statecode === 1).length,
+        'Stakeholder ids': g.map((x) => x.edm_drrstakeholderid).join(' '),
+        'DRR link': `${location.origin}/main.aspx?pagetype=entityrecord&etn=edm_applicationrepository&id=${drrId}`,
+      };
+    })
+    .sort((a, b) => b.Rows - a.Rows || a['DRR number'].localeCompare(b['DRR number']) || a.Person.localeCompare(b.Person));
+
+  const drrCount = new Set(dupes.map((d) => d['DRR link'])).size;
+  console.log(
+    `Stakeholder rows with a person: ${rows.length}. ` +
+      `Person/DRR pairs with more than one role: ${dupes.length}, on ${drrCount} DRR(s). ` +
+      `Extra rows to remove: ${dupes.reduce((n, d) => n + d.Rows - 1, 0)}.`
+  );
+  if (!dupes.length) {
+    console.log('Nothing to clean up: the DRR + user key can be created.');
+    return;
+  }
+  console.table(dupes.map(({ 'DRR link': _link, 'Stakeholder ids': _ids, ...shown }) => shown));
+
+  // CSV download (Excel-friendly: BOM, quoted fields)
+  const cols = Object.keys(dupes[0]);
+  const q = (v) => '"' + String(v).replace(/"/g, '""') + '"';
+  const csv = '﻿' + [cols.map(q).join(','), ...dupes.map((d) => cols.map((c) => q(d[c])).join(','))].join('\r\n');
+  const org = location.hostname.split('.')[0];
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = `drr-duplicate-person-roles-${org}-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  console.log(`Downloaded ${a.download}`);
+})();
