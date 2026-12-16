@@ -1,173 +1,94 @@
-// Remove someone who left the company from every DRR.
+// Report on people who are on the same DRR more than once. Read-only: it only sends GET requests.
 //
-// Finds them by GUID, because someone who left may no longer be in the User table.
+// Two lists:
+//   MUST FIX         the same person in the same role twice on one DRR. The new key (DRR + person + role) can't be
+//                    switched on until there are none. One line per stakeholder row, so you can pick which one to keep.
+//   FOR INFORMATION  the same person in different roles on one DRR. Allowed for now, nothing to fix.
 //
-// What it does, for the person in USER_ID:
-//   1. Deletes their DRR stakeholder rows, all roles (same as the Delete button, but for every DRR at once).
-//   2. Clears them from Spoke Segment Lead / Spoke Segment Lead Delegate on the Spoke Segment table.
-//   3. Takes their name and email out of the role text columns on the DRR.
-// What it only reports, because someone has to be named instead:
-//   - DRRs where they're the only Data Owner, Data Steward or (TMA) Data Custodian. Change the person on the DRR.
-//   - Spokes where they're the DGL or EDS, and Spoke Delegate rows.
+// How to run: open any EDM Tools page, F12 > Console, paste, Enter.
+// A CSV with both lists downloads too. It has names and emails: keep it out of the repo.
 //
-// How to run: open any EDM Tools page, F12 > Console, set the values below, paste, Enter.
-//   APPLY = false  only lists what would change. Run this first.
-//   APPLY = true   asks to confirm, downloads a CSV of the list (keep it out of the repo), then makes the changes.
-// Deleted rows can't be restored. Safe to run again: it only picks up what's left.
-
-var USER_ID = "00000000-0000-0000-0000-000000000000"; // the GUID in the Stakeholder field (or their Entra object id)
-var EMAIL = ""; // their old email and full name, to clean the text fields. Optional, but without them
-var FULL_NAME = ""; // text left behind with no link to the person can't be found
-var APPLY = false;
+// Rows with no person are skipped, because the key ignores them. Inactive rows count, because the key checks them.
 
 var API = Xrm.Utility.getGlobalContext().getClientUrl() + "/api/data/v9.2/";
 var FV = "@OData.Community.Display.V1.FormattedValue";
-var send = async function (method, url, body) {
-  var r = await fetch(url, {
-    method: method, credentials: "include", body: body && JSON.stringify(body),
-    headers: {
-      Accept: "application/json", "Content-Type": "application/json", "OData-Version": "4.0", "OData-MaxVersion": "4.0",
-      Prefer: 'odata.include-annotations="OData.Community.Display.V1.FormattedValue"'
-    }
-  });
-  if (!r.ok) throw new Error(r.status + " " + (await r.text()).slice(0, 300));
-  return r.status === 204 ? null : r.json();
-};
 var list = async function (path) {
   var rows = [], url = API + path;
-  while (url) { var j = await send("GET", url); rows = rows.concat(j.value); url = j["@odata.nextLink"]; }
+  while (url) {
+    var r = await fetch(url, {
+      credentials: "include",
+      headers: {
+        Accept: "application/json", "OData-Version": "4.0", "OData-MaxVersion": "4.0",
+        Prefer: 'odata.include-annotations="OData.Community.Display.V1.FormattedValue"'
+      }
+    });
+    if (!r.ok) throw new Error(r.status + " " + (await r.text()).slice(0, 300));
+    var j = await r.json();
+    rows = rows.concat(j.value);
+    url = j["@odata.nextLink"];
+  }
   return rows;
 };
-var q = function (s) { return "'" + encodeURIComponent(String(s).replace(/'/g, "''")) + "'"; };
-var same = function (a, b) { return String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase(); };
-
-// edm_role -> text column on the DRR (the email column is the same name + "email"). DGL and EDS come from the spoke.
-var ROLE_COLUMNS = {
-  784940000: "edm_datacustodian", 784940002: "edm_datagovernanceleaddelegate", 784940003: "edm_datagovernanceteam",
-  784940004: "edm_dataowner", 784940005: "edm_datasteward", 784940007: "edm_leaddatasteward",
-  784940008: "edm_spokesegmentlead", 784940009: "edm_spokesegmentleaddelegate", 784940010: "edm_dataownerdelegate",
-  784940011: "edm_datastewarddelegate", 784940012: "edm_datacustodiandelegate", 784940013: "edm_leaddatastewarddelegate"
+// Groups with more than one row for the same key
+var repeats = function (rows, keyOf) {
+  var groups = {};
+  rows.forEach(function (s) { (groups[keyOf(s)] = groups[keyOf(s)] || []).push(s); });
+  return Object.values(groups).filter(function (g) { return g.length > 1; });
 };
-// Same rule as the Delete button (edm_DRRStakeholder_Ribbon.js)
-var isRequired = function (role, drr) {
-  if (!drr || [784940000, 784940001].includes(drr.edm_governancestatus)) return false; // Not Assessed, Out of Scope
-  return role === 784940004 || role === 784940005 || (role === 784940000 && drr["_edm_applicationtype_value" + FV] === "TMA");
+var link = function (table, id) { return location.origin + "/main.aspx?pagetype=entityrecord&etn=" + table + "&id=" + id; };
+var describe = function (s) {
+  return {
+    DRR: (s.edm_ApplicationRepository && s.edm_ApplicationRepository.edm_drrnumber) || "",
+    "DRR name": s["_edm_applicationrepository_value" + FV] || "",
+    Person: s["_edm_systemuser_value" + FV] || "",
+    Email: (s.edm_SystemUser && s.edm_SystemUser.internalemailaddress) || "",
+    Role: s["edm_role" + FV] || String(s.edm_role),
+    Status: s["statecode" + FV] || "",
+    "Delegate expiry": s["edm_roledelegateexpirydate" + FV] || "",
+    "Created on": s["createdon" + FV] || "",
+    "Created by": s["_createdby_value" + FV] || "",
+    "Stakeholder link": link("edm_drrstakeholder", s.edm_drrstakeholderid),
+    "DRR link": link("edm_applicationrepository", s._edm_applicationrepository_value)
+  };
 };
+var without = function (row, cols) { var o = Object.assign({}, row); cols.forEach(function (c) { delete o[c]; }); return o; };
 
-var plan = [];
 try {
-  USER_ID = USER_ID.trim().replace(/[{}]/g, "").toLowerCase();
-  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(USER_ID) || /^[0-]+$/.test(USER_ID)) throw new Error("Set USER_ID to the person's GUID");
-  // The user record is a bonus: everything below works without it
-  var users = await list("systemusers?$select=fullname,internalemailaddress,isdisabled&$filter=systemuserid eq " + USER_ID + " or azureactivedirectoryobjectid eq " + USER_ID);
-  console.warn(users.length ? "User record: " + users.map(function (u) { return u.fullname + " <" + u.internalemailaddress + ">" + (u.isdisabled ? " (disabled)" : " (STILL ENABLED)"); }).join(", ")
-    : "No user record for this GUID. Searching by the GUID itself.");
-  var ids = [USER_ID].concat(users.map(function (u) { return u.systemuserid; })).filter(function (x, i, all) { return all.indexOf(x) === i; });
-  var isPerson = function (field) { return "(" + ids.map(function (id) { return field + " eq " + id; }).join(" or ") + ")"; };
-  var emails = [EMAIL].concat(users.map(function (u) { return u.internalemailaddress; })).filter(Boolean);
-  var names = [FULL_NAME].concat(users.map(function (u) { return u.fullname; })).filter(Boolean);
-  var isEmail = function (v) { return emails.some(function (e) { return same(e, v); }); };
-  var isName = function (v) { return names.some(function (n) { return same(n, v); }); };
+  var all = await list("edm_drrstakeholders?$select=edm_role,statecode,createdon,edm_roledelegateexpirydate,_createdby_value,_edm_applicationrepository_value,_edm_systemuser_value" +
+    "&$expand=edm_ApplicationRepository($select=edm_drrnumber),edm_SystemUser($select=internalemailaddress)" +
+    "&$filter=_edm_systemuser_value ne null and _edm_applicationrepository_value ne null and edm_role ne null&$orderby=createdon asc");
+  var personOnDrr = function (s) { return s._edm_applicationrepository_value + "|" + s._edm_systemuser_value; };
+  var byDrr = function (a, b) { return a.DRR.localeCompare(b.DRR) || a.Person.localeCompare(b.Person) || a.Role.localeCompare(b.Role); };
 
-  // 1. Stakeholder rows: the person field, or rows with an empty person field and their email (or only their name) in the text fields
-  var keepText = {}; // DRR + role where the person stays for now
-  var rows = await list("edm_drrstakeholders?$select=edm_role,edm_stakeholdername,edm_stakeholderemail,statecode,_edm_systemuser_value,_edm_applicationrepository_value" +
-    "&$expand=edm_ApplicationRepository($select=edm_drrnumber,edm_governancestatus,_edm_applicationtype_value)" +
-    "&$filter=" + isPerson("_edm_systemuser_value") +
-    (EMAIL ? " or (_edm_systemuser_value eq null and edm_stakeholderemail eq " + q(EMAIL) + ")" : "") +
-    (FULL_NAME ? " or (_edm_systemuser_value eq null and edm_stakeholderemail eq null and edm_stakeholdername eq " + q(FULL_NAME) + ")" : ""));
-  for (var s of rows) {
-    var drr = s.edm_ApplicationRepository, drrId = s._edm_applicationrepository_value;
-    var item = {
-      Action: "Delete", Where: "DRR Stakeholder", Record: ((drr && drr.edm_drrnumber) || "(no DRR)") + " " + (s["_edm_applicationrepository_value" + FV] || ""),
-      Detail: (s["edm_role" + FV] || "") + ", text: " + (s.edm_stakeholdername || s.edm_stakeholderemail || "(empty)"), Result: "", key: drrId + s.edm_role, method: "DELETE", url: API + "edm_drrstakeholders(" + s.edm_drrstakeholderid + ")"
-    };
-    if (s.statecode === 0 && s._edm_systemuser_value && isRequired(s.edm_role, drr)) {
-      var holders = await list("edm_drrstakeholders?$select=_edm_systemuser_value&$filter=_edm_applicationrepository_value eq " + drrId +
-        " and edm_role eq " + s.edm_role + " and statecode eq 0 and _edm_systemuser_value ne null");
-      if (!holders.some(function (h) { return !ids.includes(h._edm_systemuser_value); })) {
-        item.Action = "Replace by hand"; item.Detail += " (only one on this DRR)"; item.url = null; keepText[item.key] = true;
-      }
-    }
-    plan.push(item);
-    var shown = s["_edm_systemuser_value" + FV]; // the name on the link itself
-    if (shown && !isName(shown)) names.push(shown);
-  }
+  var exact = repeats(all, function (s) { return personOnDrr(s) + "|" + s.edm_role; });
+  var mustFix = exact.flat().map(describe).sort(byDrr);
 
-  // 2. Spoke Segment lookups
-  for (var nav of ["edm_SpokeSegmentLead", "edm_SpokeSegmentLeadDelegate"]) {
-    for (var seg of await list("edm_spokesegments?$select=edm_spokesegmentname&$filter=" + isPerson("_" + nav.toLowerCase() + "_value"))) {
-      plan.push({ Action: "Clear", Where: "Spoke Segment", Record: seg.edm_spokesegmentname, Detail: nav === "edm_SpokeSegmentLead" ? "Spoke Segment Lead" : "Spoke Segment Lead Delegate",
-        Result: "", method: "DELETE", url: API + "edm_spokesegments(" + seg.edm_spokesegmentid + ")/" + nav + "/$ref" });
-    }
-  }
+  // Different roles only: exact duplicates alone don't count as "several roles"
+  var several = repeats(all, personOnDrr).filter(function (g) { return new Set(g.map(function (s) { return s.edm_role; })).size > 1; });
+  var forInfo = several.flat().map(describe).sort(byDrr);
+  var severalTable = several.map(function (g) {
+    var roles = g.map(function (s) { return describe(s).Role; }).filter(function (r, i, rs) { return rs.indexOf(r) === i; }).sort();
+    return Object.assign(without(describe(g[0]), ["Role", "Status", "Delegate expiry", "Created on", "Created by", "Stakeholder link", "DRR link"]), { Roles: roles.join(", ") });
+  }).sort(function (a, b) { return a.DRR.localeCompare(b.DRR) || a.Person.localeCompare(b.Person); });
 
-  // Report only: these need a new person
-  for (var f of [["edm_datagovernancelead", "Data Governance Lead"], ["edm_executivedatasteward", "Executive Data Steward"]]) {
-    for (var sp of await list("edm_organizationalspokes?$select=edm_spokename&$filter=" + isPerson("_" + f[0] + "_value"))) {
-      plan.push({ Action: "Replace by hand", Where: "Organizational Spoke", Record: sp.edm_spokename, Detail: f[1], Result: "" });
-    }
-  }
-  for (var sd of await list("edm_spokedelegates?$select=edm_name,_edm_spoke_value&$filter=" + isPerson("_edm_delegate_value"))) {
-    plan.push({ Action: "Check by hand", Where: "Spoke Delegate", Record: sd["_edm_spoke_value" + FV] || "", Detail: sd.edm_name, Result: "" });
-  }
+  console.warn("Checked " + all.length + " stakeholder rows with a person, on " + location.hostname + ".");
+  console.warn("MUST FIX: " + exact.length + " exact duplicates (same DRR, person and role). Rows to remove: " + (mustFix.length - exact.length) + "." +
+    (exact.length ? "" : " Nothing to clean up, the new key can be created."));
+  if (mustFix.length) console.table(mustFix.map(function (r) { return without(r, ["DRR link"]); }));
+  console.warn("FOR INFORMATION: " + several.length + " cases of one person with several roles on a DRR. Nothing to fix.");
+  if (severalTable.length) console.table(severalTable);
 
-  // 3. DRR text columns ("A | B"). The flows do this too after a delete; this also covers leftovers and flows that are off.
-  var split = function (v) { return String(v || "").split("|").map(function (x) { return x.trim(); }).filter(Boolean); };
-  if (!EMAIL || !FULL_NAME) console.warn("EMAIL or FULL_NAME is empty, so some leftover text may be missed.");
-  for (var role of emails.length || names.length ? Object.keys(ROLE_COLUMNS) : []) {
-    var col = ROLE_COLUMNS[role], mail = col + "email";
-    var hits = await list("edm_applicationrepositories?$select=edm_drrnumber,edm_dataassetname," + col + "," + mail + "&$filter=" +
-      emails.map(function (e) { return "contains(" + mail + "," + q(e) + ")"; }).concat(names.map(function (n) { return "contains(" + col + "," + q(n) + ")"; })).join(" or "));
-    for (var d of hits) {
-      var mails = split(d[mail]), people = split(d[col]);
-      var mailsLeft = mails.filter(function (m) { return !isEmail(m); });
-      var at = people.findIndex(isName);
-      if (mailsLeft.length === mails.length && mails.length) { // the name is there but not the email: could be someone else
-        if (at >= 0) plan.push({ Action: "Check by hand", Where: "DRR text columns", Record: d.edm_drrnumber + " " + (d.edm_dataassetname || ""), Detail: col + ": same name, email is " + d[mail], Result: "" });
-        continue;
-      }
-      var peopleLeft = people.filter(function (_, i) { return i !== at; });
-      if (mailsLeft.length === mails.length && at < 0) continue;
-      if (keepText[d.edm_applicationrepositoryid + role]) continue;
-      var body = {};
-      body[col] = peopleLeft.join(" | ") || null;
-      body[mail] = mailsLeft.join(" | ") || null;
-      plan.push({ Action: "Clear", Where: "DRR text columns", Record: d.edm_drrnumber + " " + (d.edm_dataassetname || ""), Detail: col + ": " + d[col] + "  ->  " + (body[col] || "(empty)"),
-        Result: "", key: d.edm_applicationrepositoryid + role, method: "PATCH", url: API + "edm_applicationrepositories(" + d.edm_applicationrepositoryid + ")", body: body });
-    }
-  }
-
-  var todo = plan.filter(function (p) { return p.url; });
-  var count = function (where) { return todo.filter(function (p) { return p.Where === where; }).length; };
-  var summary = "delete " + count("DRR Stakeholder") + " stakeholder rows, clear " + count("Spoke Segment") + " Spoke Segment fields, clean " +
-    count("DRR text columns") + " DRR text fields";
-  var byHand = plan.length - todo.length;
-
-  if (!APPLY) {
-    console.warn("DRY RUN, nothing changed. Would " + summary + ". To handle by hand: " + byHand + ". Set APPLY = true to do it.");
-  } else if (!todo.length) {
-    console.warn("Nothing to change. To handle by hand: " + byHand + ".");
-  } else if (!confirm("On " + location.hostname + ", for " + (names.join(", ") || USER_ID) + ":\n\n" + summary + ".\n\nDeleted rows can't be restored. Continue?")) {
-    console.warn("Cancelled, nothing changed.");
-  } else {
-    var esc = function (v) { return '"' + String(v == null ? "" : v).replace(/"/g, '""') + '"'; };
-    var csv = "﻿" + [["Action", "Where", "Record", "Detail", "Url"]].concat(plan.map(function (p) { return [p.Action, p.Where, p.Record, p.Detail, p.url]; }))
-      .map(function (r) { return r.map(esc).join(","); }).join("\r\n");
+  if (mustFix.length || forInfo.length) {
+    var lines = mustFix.map(function (r) { return Object.assign({ List: "Must fix" }, r); })
+      .concat(forInfo.map(function (r) { return Object.assign({ List: "For information" }, r); }));
+    var esc = function (v) { return '"' + String(v).replace(/"/g, '""') + '"'; };
+    var csv = "\uFEFF" + [Object.keys(lines[0])].concat(lines.map(Object.values)).map(function (r) { return r.map(esc).join(","); }).join("\r\n");
     var a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-    a.download = "drr-remove-person-" + new Date().toISOString().slice(0, 10) + ".csv";
+    a.download = "drr-stakeholder-duplicates-" + location.hostname.split(".")[0] + "-" + new Date().toISOString().slice(0, 10) + ".csv";
     a.click();
-
-    var failed = {};
-    for (var p of todo) {
-      if (p.method === "PATCH" && failed[p.key]) { p.Result = "Skipped, the stakeholder row is still there"; continue; }
-      try { await send(p.method, p.url, p.body); p.Result = "Done"; }
-      catch (e) { p.Result = "FAILED: " + e.message; if (p.key) failed[p.key] = true; }
-    }
-    console.warn("Finished. Done: " + todo.filter(function (p) { return p.Result === "Done"; }).length + " of " + todo.length + ". To handle by hand: " + byHand + ".");
+    console.warn("Downloaded " + a.download);
   }
 } catch (e) {
   console.warn("Script failed: " + e.message);
 }
-console.table(plan.map(function (p) { return { Action: p.Action, Where: p.Where, Record: p.Record, Detail: p.Detail, Result: p.Result }; }));
