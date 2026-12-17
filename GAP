@@ -1,94 +1,111 @@
-// Report on people who are on the same DRR more than once. Read-only: it only sends GET requests.
+// Bulk access nudge for CIBC PRD: runs the same 4 calls as grant-access-nudge.console.js on many people,
+// so they join the BasicUser group team without having to sign in first. All calls are GETs; nothing is written.
+// Paste into the browser console on any EDM Tools page in PRD.
 //
-// Two lists:
-//   MUST FIX         the same person in the same role twice on one DRR. The new key (DRR + person + role) can't be
-//                    switched on until there are none. One line per stakeholder row, so you can pick which one to keep.
-//   FOR INFORMATION  the same person in different roles on one DRR. Allowed for now, nothing to fix.
-//
-// How to run: open any EDM Tools page, F12 > Console, paste, Enter.
-// A CSV with both lists downloads too. It has names and emails: keep it out of the repo.
-//
-// Rows with no person are skipped, because the key ignores them. Inactive rows count, because the key checks them.
+// Who it does:
+//   EMAILS filled in -> those people (emails, UPNs or Entra object ids, one per line, e.g. the group's member export).
+//   EMAILS empty     -> every enabled user who has no access yet.
+// It skips anyone who already has access, and anyone it has nudged before in this browser, so run it again
+// to carry on where it stopped. Forget the "done" list with: localStorage.removeItem("edm-nudge-done")
+// Stop early: type  STOP_NUDGE = true  in the console (it finishes the people in flight), or close the tab.
+var EMAILS = `
+`;
+var MAX_PEOPLE = 2000; // per run (about 8,000 calls). Keep each run well under the daily request allowance.
+var PARALLEL = 4;      // people at a time. Each person's 4 calls always run back-to-back; that's what makes it work.
 
-var API = Xrm.Utility.getGlobalContext().getClientUrl() + "/api/data/v9.2/";
-var FV = "@OData.Community.Display.V1.FormattedValue";
-var list = async function (path) {
-  var rows = [], url = API + path;
-  while (url) {
-    var r = await fetch(url, {
-      credentials: "include",
-      headers: {
-        Accept: "application/json", "OData-Version": "4.0", "OData-MaxVersion": "4.0",
-        Prefer: 'odata.include-annotations="OData.Community.Display.V1.FormattedValue"'
-      }
-    });
-    if (!r.ok) throw new Error(r.status + " " + (await r.text()).slice(0, 300));
-    var j = await r.json();
-    rows = rows.concat(j.value);
-    url = j["@odata.nextLink"];
+var API = (typeof BASE !== "undefined" ? BASE : Xrm.Utility.getGlobalContext().getClientUrl()) + "/api/data/v9.2/";
+var HDR = { Accept: "application/json", "OData-Version": "4.0", "OData-MaxVersion": "4.0" }; // no paging header: functions reject it
+if (typeof AUTH !== "undefined") Object.assign(HDR, AUTH);
+var store = typeof localStorage !== "undefined" ? localStorage : STORE;
+var sleep = function (s) { return new Promise(function (res) { setTimeout(res, s * 1000); }); };
+// Waits and retries when Dataverse says we're going too fast (429), instead of failing the person.
+var req = async function (path) {
+  for (var i = 0; ; i++) {
+    var r = await fetch(API + path, { credentials: "include", headers: HDR });
+    if ((r.status === 429 || r.status === 503) && i < 6) { await sleep(Number(r.headers.get("Retry-After")) || 30); continue; }
+    return r;
   }
-  return rows;
 };
-// Groups with more than one row for the same key
-var repeats = function (rows, keyOf) {
-  var groups = {};
-  rows.forEach(function (s) { (groups[keyOf(s)] = groups[keyOf(s)] || []).push(s); });
-  return Object.values(groups).filter(function (g) { return g.length > 1; });
+var get = async function (path) {
+  var r = await req(path);
+  if (!r.ok) throw new Error(r.status + " " + path.slice(0, 80) + ": " + (await r.text()).slice(0, 300));
+  return r.json();
 };
-var link = function (table, id) { return location.origin + "/main.aspx?pagetype=entityrecord&etn=" + table + "&id=" + id; };
-var describe = function (s) {
-  return {
-    DRR: (s.edm_ApplicationRepository && s.edm_ApplicationRepository.edm_drrnumber) || "",
-    "DRR name": s["_edm_applicationrepository_value" + FV] || "",
-    Person: s["_edm_systemuser_value" + FV] || "",
-    Email: (s.edm_SystemUser && s.edm_SystemUser.internalemailaddress) || "",
-    Role: s["edm_role" + FV] || String(s.edm_role),
-    Status: s["statecode" + FV] || "",
-    "Delegate expiry": s["edm_roledelegateexpirydate" + FV] || "",
-    "Created on": s["createdon" + FV] || "",
-    "Created by": s["_createdby_value" + FV] || "",
-    "Stakeholder link": link("edm_drrstakeholder", s.edm_drrstakeholderid),
-    "DRR link": link("edm_applicationrepository", s._edm_applicationrepository_value)
-  };
+var call = async function (path) { var r = await req(path); return r.ok ? "" : r.status + " " + (await r.text()).slice(0, 120); };
+var USER = "$select=fullname,azureactivedirectoryobjectid&$expand=teammembership_association($select=name),systemuserroles_association($select=name)";
+var hasAccess = function (u) {
+  return u.teammembership_association.some(function (t) { return /BasicUser/i.test(t.name); }) || u.systemuserroles_association.length > 0;
 };
-var without = function (row, cols) { var o = Object.assign({}, row); cols.forEach(function (c) { delete o[c]; }); return o; };
+var nudge = async function (id, aad, crId) {
+  var errs = [
+    await call("systemusers(" + id + ")/Microsoft.Dynamics.CRM.RetrievePrincipalAccess(Target=@t)?@t=" +
+      encodeURIComponent(JSON.stringify({ "@odata.id": "edm_srochangerequests(" + crId + ")" }))),
+    await call("RetrieveAccessOrigin(ObjectId=@o,LogicalName=@l,PrincipalId=@p)?@o=" + crId + "&@l=" +
+      encodeURIComponent("'edm_srochangerequest'") + "&@p=" + id),
+    aad ? await call("RetrieveAadUserRoles(DirectoryObjectId=@d)?@d=" + aad) : "",
+    await call("systemusers(" + id + ")/Microsoft.Dynamics.CRM.RetrieveUserPrivileges")
+  ].filter(Boolean);
+  return errs.join("; ");
+};
 
+var out;
 try {
-  var all = await list("edm_drrstakeholders?$select=edm_role,statecode,createdon,edm_roledelegateexpirydate,_createdby_value,_edm_applicationrepository_value,_edm_systemuser_value" +
-    "&$expand=edm_ApplicationRepository($select=edm_drrnumber),edm_SystemUser($select=internalemailaddress)" +
-    "&$filter=_edm_systemuser_value ne null and _edm_applicationrepository_value ne null and edm_role ne null&$orderby=createdon asc");
-  var personOnDrr = function (s) { return s._edm_applicationrepository_value + "|" + s._edm_systemuser_value; };
-  var byDrr = function (a, b) { return a.DRR.localeCompare(b.DRR) || a.Person.localeCompare(b.Person) || a.Role.localeCompare(b.Role); };
+  STOP_NUDGE = false;
+  var done = new Set(JSON.parse(store.getItem("edm-nudge-done") || "[]"));
+  var saveDone = function () { store.setItem("edm-nudge-done", JSON.stringify(Array.from(done))); };
+  // Any one record will do as the target for the access checks.
+  var cr = (await get("edm_srochangerequests?$select=edm_srochangerequestid&$top=1&$orderby=createdon desc")).value[0];
+  if (!cr) throw new Error("no RRT change request found to check access against");
 
-  var exact = repeats(all, function (s) { return personOnDrr(s) + "|" + s.edm_role; });
-  var mustFix = exact.flat().map(describe).sort(byDrr);
-
-  // Different roles only: exact duplicates alone don't count as "several roles"
-  var several = repeats(all, personOnDrr).filter(function (g) { return new Set(g.map(function (s) { return s.edm_role; })).size > 1; });
-  var forInfo = several.flat().map(describe).sort(byDrr);
-  var severalTable = several.map(function (g) {
-    var roles = g.map(function (s) { return describe(s).Role; }).filter(function (r, i, rs) { return rs.indexOf(r) === i; }).sort();
-    return Object.assign(without(describe(g[0]), ["Role", "Status", "Delegate expiry", "Created on", "Created by", "Stakeholder link", "DRR link"]), { Roles: roles.join(", ") });
-  }).sort(function (a, b) { return a.DRR.localeCompare(b.DRR) || a.Person.localeCompare(b.Person); });
-
-  console.warn("Checked " + all.length + " stakeholder rows with a person, on " + location.hostname + ".");
-  console.warn("MUST FIX: " + exact.length + " exact duplicates (same DRR, person and role). Rows to remove: " + (mustFix.length - exact.length) + "." +
-    (exact.length ? "" : " Nothing to clean up, the new key can be created."));
-  if (mustFix.length) console.table(mustFix.map(function (r) { return without(r, ["DRR link"]); }));
-  console.warn("FOR INFORMATION: " + several.length + " cases of one person with several roles on a DRR. Nothing to fix.");
-  if (severalTable.length) console.table(severalTable);
-
-  if (mustFix.length || forInfo.length) {
-    var lines = mustFix.map(function (r) { return Object.assign({ List: "Must fix" }, r); })
-      .concat(forInfo.map(function (r) { return Object.assign({ List: "For information" }, r); }));
-    var esc = function (v) { return '"' + String(v).replace(/"/g, '""') + '"'; };
-    var csv = "\uFEFF" + [Object.keys(lines[0])].concat(lines.map(Object.values)).map(function (r) { return r.map(esc).join(","); }).join("\r\n");
-    var a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-    a.download = "drr-stakeholder-duplicates-" + location.hostname.split(".")[0] + "-" + new Date().toISOString().slice(0, 10) + ".csv";
-    a.click();
-    console.warn("Downloaded " + a.download);
+  var todo = []; // { key, id?, aad? }
+  var lines = EMAILS.split(/[\s,;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+  if (lines.length) {
+    todo = lines.map(function (k) { return { key: k.toLowerCase() }; });
+  } else {
+    var url = "systemusers?$select=systemuserid,fullname,azureactivedirectoryobjectid&$filter=isdisabled eq false and accessmode eq 0" +
+      " and not teammembership_association/any(t:contains(t/name,'BasicUser')) and not systemuserroles_association/any()";
+    while (url) {
+      var page = await get(url);
+      page.value.forEach(function (u) { todo.push({ key: u.fullname, id: u.systemuserid, aad: u.azureactivedirectoryobjectid }); });
+      url = page["@odata.nextLink"] ? page["@odata.nextLink"].split("/api/data/v9.2/")[1] : null;
+    }
   }
+  var waiting = todo.filter(function (p) { return !done.has(p.id || p.key); });
+  var batch = waiting.slice(0, MAX_PEOPLE);
+  console.warn("Nudging " + batch.length + " people (" + waiting.length + " not done yet, " + (todo.length - waiting.length) + " done before).");
+
+  var n = { nudged: 0, had: 0, missing: [], failed: [] }, next = 0, started = Date.now();
+  var worker = async function () {
+    while (next < batch.length && !STOP_NUDGE) {
+      var p = batch[next++];
+      try {
+        if (!p.id) { // pasted entry: look the person up, skip them if they already have access
+          var k = p.key.replace(/'/g, "''");
+          var f = /^[0-9a-f-]{36}$/.test(k) ? "azureactivedirectoryobjectid eq " + k : "internalemailaddress eq '" + k + "' or domainname eq '" + k + "'";
+          var u = (await get("systemusers?" + USER + "&$filter=" + encodeURIComponent(f))).value[0];
+          if (!u) { n.missing.push(p.key); continue; }
+          if (hasAccess(u)) { n.had++; done.add(p.key); continue; }
+          p.id = u.systemuserid; p.aad = u.azureactivedirectoryobjectid; p.key = u.fullname + " <" + p.key + ">";
+        }
+        var err = await nudge(p.id, p.aad, cr.edm_srochangerequestid);
+        if (err) n.failed.push(p.key + ": " + err); else n.nudged++;
+        done.add(lines.length ? p.key.replace(/^.*<|>$/g, "") : p.id);
+      } catch (e) { n.failed.push(p.key + ": " + e.message); }
+      var c = n.nudged + n.had + n.missing.length + n.failed.length;
+      if (c % 100 === 0) { saveDone(); console.warn(c + " of " + batch.length + " in " + Math.round((Date.now() - started) / 60000) + " min"); }
+    }
+  };
+  await Promise.all(Array.from({ length: PARALLEL }, worker));
+  saveDone();
+  var left = waiting.length - (n.nudged + n.had + n.missing.length + n.failed.length);
+  out = [
+    (STOP_NUDGE ? "Stopped. " : "") + "Nudged " + n.nudged + ", already had access " + n.had + ", not in Dataverse " + n.missing.length +
+      ", failed " + n.failed.length + ", in " + Math.round((Date.now() - started) / 60000) + " min.",
+    left > 0 ? left + " people still to do: paste the script again to carry on." : "Nobody left to do.",
+    "Access shows up about 10 minutes after the nudge."
+  ].concat(n.missing.length ? ["Not in Dataverse (no user record, so the nudge can't help): " + n.missing.join(", ")] : [])
+   .concat(n.failed.slice(0, 50));
 } catch (e) {
-  console.warn("Script failed: " + e.message);
+  out = "Script failed: " + e.message;
 }
+out;
