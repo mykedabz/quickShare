@@ -1,13 +1,1 @@
-Hi Gwen,
 
-I've checked RRT-00006415 and your change request (RRT-00006415-CR1) went through. Here's what happened:
-
-Your request changed the Executive or the Record Owner, so it needed the Executive's approval. It wasn't approved automatically. It went to Natasha Bruyea.
-Natasha approved it on Dec 11 at 2:29 PM, and the system then updated the record. Until then, the record kept its old values. That's why it looked unchanged if you checked on Dec 10 or the morning of Dec 11.
-The record now shows your changes: Record Owner Muska Sultanee, Executive Natasha Bruyea, SRO and Lead SRO Gwen Almeida, LOB1 Talent, LOB2 Organizational Design & Effectiveness (ODE). Its Version field shows CR1.
-One thing that can be confusing: the Legacy section near the bottom of the form shows the values from the old system at migration. Change requests never update it, so it will always show the original names.
-
-If you still see the old values, please refresh the record (or close and reopen it). Let me know if anything still looks off.
-
-Thanks,
-Regan
