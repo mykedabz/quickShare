@@ -1,111 +1,140 @@
-// Bulk access nudge for CIBC PRD: runs the same 4 calls as grant-access-nudge.console.js on many people,
-// so they join the BasicUser group team without having to sign in first. All calls are GETs; nothing is written.
-// Paste into the browser console on any EDM Tools page in PRD.
+// Overnight access nudge for CIBC PRD: runs the 4 calls from grant-access-nudge.console.js on every enabled user
+// who has no access yet, so they join the BasicUser group team without signing in first. All calls are GETs.
+// Paste into the browser console on any EDM Tools page in PRD, and leave that tab open in its own window.
 //
-// Who it does:
-//   EMAILS filled in -> those people (emails, UPNs or Entra object ids, one per line, e.g. the group's member export).
-//   EMAILS empty     -> every enabled user who has no access yet.
-// It skips anyone who already has access, and anyone it has nudged before in this browser, so run it again
-// to carry on where it stopped. Forget the "done" list with: localStorage.removeItem("edm-nudge-done")
-// Stop early: type  STOP_NUDGE = true  in the console (it finishes the people in flight), or close the tab.
-var EMAILS = `
-`;
-var MAX_PEOPLE = 2000; // per run (about 8,000 calls). Keep each run well under the daily request allowance.
-var PARALLEL = 4;      // people at a time. Each person's 4 calls always run back-to-back; that's what makes it work.
+// Every evening: refresh the page and paste it again. It ends by itself at STOP_HOUR, or earlier at DAILY_PEOPLE.
+// Resume: each run asks PRD who still has no access, then starts after the last person done (saved in this browser).
+// Stop:   type  STOP_NUDGE = true  in the console, or close the tab. Nothing is lost.
+var STOP_HOUR = 9;         // stops at the next 9 a.m. on this computer's clock
+var DAILY_PEOPLE = 7500;   // in any 24 hours. 4 calls each = 30,000 of the 40,000 a premium licence allows.
+var PEOPLE_PER_SECOND = 1; // about 1,200 calls per 5 minutes; Dataverse allows 6,000.
+var CHECK_FIRST = true;    // don't start if most of the test people still have no access
 
 var API = (typeof BASE !== "undefined" ? BASE : Xrm.Utility.getGlobalContext().getClientUrl()) + "/api/data/v9.2/";
 var HDR = { Accept: "application/json", "OData-Version": "4.0", "OData-MaxVersion": "4.0" }; // no paging header: functions reject it
 if (typeof AUTH !== "undefined") Object.assign(HDR, AUTH);
-var store = typeof localStorage !== "undefined" ? localStorage : STORE;
+var GROUP = 4; // people side by side; each person's own 4 calls run back-to-back, which is what makes it work
 var sleep = function (s) { return new Promise(function (res) { setTimeout(res, s * 1000); }); };
-// Waits and retries when Dataverse says we're going too fast (429), instead of failing the person.
+var load = function (k, d) { return JSON.parse(localStorage.getItem("edm-nudge-" + k) || JSON.stringify(d)); };
+var save = function (k, v) { localStorage.setItem("edm-nudge-" + k, JSON.stringify(v)); };
+var clock = function () { return new Date(Date.now()).toLocaleTimeString(); };
+var fatal = function (m) { var e = new Error(m); e.fatal = true; return e; };
+
+// One GET. Waits out network drops (up to an hour), "too fast" (429) and server errors. Returns { ok, status, body }.
 var req = async function (path) {
-  for (var i = 0; ; i++) {
-    var r = await fetch(API + path, { credentials: "include", headers: HDR });
-    if ((r.status === 429 || r.status === 503) && i < 6) { await sleep(Number(r.headers.get("Retry-After")) || 30); continue; }
-    return r;
+  for (var net = 0, busy = 0, r, text; ;) {
+    if (STOP_NUDGE) throw fatal("stopped by you");
+    try { r = await fetch(API + path, { credentials: "include", headers: HDR }); text = await r.text(); }
+    catch (e) {
+      if (Date.now() >= stopAt) throw fatal("it's " + STOP_HOUR + ":00");
+      if (++net > 60) throw fatal("no connection for an hour, or your sign-in expired");
+      if (net === 1) console.warn(clock() + " Can't reach Dataverse. Retrying every minute.");
+      await sleep(60); continue;
+    }
+    if (r.status === 401) throw fatal("your sign-in expired");
+    if (r.status === 429 && ++busy <= 20) { await sleep(Number(r.headers.get("Retry-After")) || 30); continue; }
+    if (r.status >= 500 && ++busy <= 3) { await sleep(10); continue; }
+    if (r.ok && !/json/i.test(r.headers.get("Content-Type") || "")) throw fatal("got a sign-in page instead of data");
+    return { ok: r.ok, status: r.status, body: text };
   }
 };
-var get = async function (path) {
-  var r = await req(path);
-  if (!r.ok) throw new Error(r.status + " " + path.slice(0, 80) + ": " + (await r.text()).slice(0, 300));
-  return r.json();
+var withoutAccess = async function () {
+  var list = [], url = "systemusers?$select=systemuserid,fullname,azureactivedirectoryobjectid&$filter=isdisabled eq false and accessmode eq 0" +
+    " and not teammembership_association/any(t:contains(t/name,'BasicUser')) and not systemuserroles_association/any()";
+  while (url) {
+    var r = await req(url);
+    if (!r.ok) throw new Error(r.status + " listing users: " + r.body.slice(0, 300));
+    var page = JSON.parse(r.body);
+    list = list.concat(page.value);
+    url = page["@odata.nextLink"] ? page["@odata.nextLink"].split("/api/data/v9.2/")[1] : null;
+  }
+  return list.sort(function (a, b) { return a.systemuserid < b.systemuserid ? -1 : 1; }); // fixed order, so one id marks our place
 };
-var call = async function (path) { var r = await req(path); return r.ok ? "" : r.status + " " + (await r.text()).slice(0, 120); };
-var USER = "$select=fullname,azureactivedirectoryobjectid&$expand=teammembership_association($select=name),systemuserroles_association($select=name)";
-var hasAccess = function (u) {
-  return u.teammembership_association.some(function (t) { return /BasicUser/i.test(t.name); }) || u.systemuserroles_association.length > 0;
-};
-var nudge = async function (id, aad, crId) {
-  var errs = [
-    await call("systemusers(" + id + ")/Microsoft.Dynamics.CRM.RetrievePrincipalAccess(Target=@t)?@t=" +
-      encodeURIComponent(JSON.stringify({ "@odata.id": "edm_srochangerequests(" + crId + ")" }))),
-    await call("RetrieveAccessOrigin(ObjectId=@o,LogicalName=@l,PrincipalId=@p)?@o=" + crId + "&@l=" +
-      encodeURIComponent("'edm_srochangerequest'") + "&@p=" + id),
-    aad ? await call("RetrieveAadUserRoles(DirectoryObjectId=@d)?@d=" + aad) : "",
-    await call("systemusers(" + id + ")/Microsoft.Dynamics.CRM.RetrieveUserPrivileges")
+// Returns "" when all 4 calls worked, otherwise what failed.
+var nudge = async function (u, crId) {
+  var id = u.systemuserid, aad = u.azureactivedirectoryobjectid, errs = [];
+  var paths = [
+    "systemusers(" + id + ")/Microsoft.Dynamics.CRM.RetrievePrincipalAccess(Target=@t)?@t=" +
+      encodeURIComponent(JSON.stringify({ "@odata.id": "edm_srochangerequests(" + crId + ")" })),
+    "RetrieveAccessOrigin(ObjectId=@o,LogicalName=@l,PrincipalId=@p)?@o=" + crId + "&@l=" + encodeURIComponent("'edm_srochangerequest'") + "&@p=" + id,
+    aad ? "RetrieveAadUserRoles(DirectoryObjectId=@d)?@d=" + aad : null,
+    "systemusers(" + id + ")/Microsoft.Dynamics.CRM.RetrieveUserPrivileges"
   ].filter(Boolean);
-  return errs.join("; ");
+  for (var p of paths) { var r = await req(p); if (!r.ok) errs.push(r.status + " " + r.body.slice(0, 120)); }
+  return errs.length ? u.fullname + ": " + errs.join("; ") : "";
+};
+// People nudged per clock hour, so the daily limit holds across pastes. Counts this hour and the 23 before it.
+var hourNow = function () { return Math.floor(Date.now() / 3600000); };
+var usedToday = function () { var h = load("hours", {}); return Object.keys(h).reduce(function (s, k) { return s + (k > hourNow() - 24 ? h[k] : 0); }, 0); };
+// When the oldest hour that counts drops out and makes room again.
+var roomAt = function () { return (Math.min.apply(null, Object.keys(load("hours", {})).filter(function (k) { return k > hourNow() - 24; })) + 24) * 3600000; };
+var countPeople = function (n) {
+  var h = load("hours", {}), keep = {};
+  Object.keys(h).forEach(function (k) { if (k > hourNow() - 24) keep[k] = h[k]; });
+  keep[hourNow()] = (keep[hourNow()] || 0) + n; save("hours", keep);
 };
 
+var main = async function () {
+  var cr = JSON.parse((await req("edm_srochangerequests?$select=edm_srochangerequestid&$top=1&$orderby=createdon desc")).body).value[0];
+  if (!cr) throw new Error("no RRT change request found to check access against");
+  var all = await withoutAccess(), place = load("place", "");
+  var todo = all.filter(function (u) { return u.systemuserid > place; });
+  var tested = load("done", []); // left by the earlier test version
+  if (!place && tested.length && CHECK_FIRST) {
+    var still = all.filter(function (u) { return tested.indexOf(u.systemuserid) !== -1; }).length;
+    console.warn("Test check: " + (tested.length - still) + " of the " + tested.length + " test people have access now.");
+    if (still > tested.length / 2) return ["NOT STARTED: " + still + " of the " + tested.length + " test people still have no access. If the test was under an hour ago, wait and paste again."];
+  }
+  console.warn((place ? "Carrying on. " + (all.length - todo.length) + " people before our place still have no access (recent ones can take an hour). " : "Starting. ") +
+    todo.length + " people to do, " + usedToday() + " done in the last 24 hours. Stops at " + STOP_HOUR + ":00 at the latest.");
+
+  var done = 0, streak = 0, pending = [], failed = load("failed", []), due = Date.now(), stopWhy = "", told = false;
+  try {
+    for (var i = 0; i < todo.length; i += GROUP) {
+      while (usedToday() + GROUP > DAILY_PEOPLE) {
+        if (STOP_NUDGE) throw fatal("stopped by you");
+        if (roomAt() >= stopAt) throw fatal("tonight's " + DAILY_PEOPLE + " are done");
+        if (!told) { told = true; console.warn(clock() + " Daily limit reached for now. Carrying on at " + new Date(roomAt()).toLocaleTimeString() + "."); }
+        await sleep(60);
+      }
+      told = false;
+      if (Date.now() >= stopAt) throw fatal("it's " + STOP_HOUR + ":00");
+      // A hidden tab's timers can fire a minute late, so catch up on up to 2 minutes of missed time.
+      due = Math.max(due, Date.now() - 120000);
+      if (due > Date.now()) await sleep((due - Date.now()) / 1000);
+      due += GROUP / PEOPLE_PER_SECOND * 1000;
+
+      var group = todo.slice(i, i + GROUP);
+      countPeople(group.length);
+      var errs = (await Promise.all(group.map(function (u) { return nudge(u, cr.edm_srochangerequestid); }))).filter(Boolean);
+      pending = pending.concat(errs);
+      streak = errs.length === group.length ? streak + 1 : 0;
+      if (streak >= 5) throw fatal("the last 5 groups all failed: " + errs[0]); // our place stays before them
+      if (!streak) {
+        failed = failed.concat(pending).slice(-200); pending = [];
+        save("failed", failed); save("place", group[group.length - 1].systemuserid);
+      }
+      done += group.length;
+      if (done % 500 < group.length) console.warn(clock() + " " + done + " done, " + (todo.length - done) + " to go, " + failed.length + " failed.");
+    }
+  } catch (e) { stopWhy = e.message; }
+  if (stopWhy) return ["STOPPED: " + stopWhy + ".", done + " done this time, " + (todo.length - done) + " to go (about " + Math.ceil((todo.length - done) / DAILY_PEOPLE) + " more evenings). Refresh the page and paste again to carry on."];
+  failed = failed.concat(pending);
+  ["place", "failed", "done"].forEach(function (k) { localStorage.removeItem("edm-nudge-" + k); });
+  return ["FINISHED. " + done + " done this time, " + failed.length + " failed.",
+    "Still without access right now: " + (await withoutAccess()).length + " (recent ones can take an hour). Paste again tomorrow to retry whoever is left."].concat(failed.slice(0, 50));
+};
+
+var stopAt = new Date(Date.now());
+stopAt.setHours(STOP_HOUR, 0, 0, 0);
+if (stopAt <= Date.now()) stopAt.setDate(stopAt.getDate() + 1);
+stopAt = stopAt.getTime();
 var out;
 try {
   STOP_NUDGE = false;
-  var done = new Set(JSON.parse(store.getItem("edm-nudge-done") || "[]"));
-  var saveDone = function () { store.setItem("edm-nudge-done", JSON.stringify(Array.from(done))); };
-  // Any one record will do as the target for the access checks.
-  var cr = (await get("edm_srochangerequests?$select=edm_srochangerequestid&$top=1&$orderby=createdon desc")).value[0];
-  if (!cr) throw new Error("no RRT change request found to check access against");
-
-  var todo = []; // { key, id?, aad? }
-  var lines = EMAILS.split(/[\s,;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
-  if (lines.length) {
-    todo = lines.map(function (k) { return { key: k.toLowerCase() }; });
-  } else {
-    var url = "systemusers?$select=systemuserid,fullname,azureactivedirectoryobjectid&$filter=isdisabled eq false and accessmode eq 0" +
-      " and not teammembership_association/any(t:contains(t/name,'BasicUser')) and not systemuserroles_association/any()";
-    while (url) {
-      var page = await get(url);
-      page.value.forEach(function (u) { todo.push({ key: u.fullname, id: u.systemuserid, aad: u.azureactivedirectoryobjectid }); });
-      url = page["@odata.nextLink"] ? page["@odata.nextLink"].split("/api/data/v9.2/")[1] : null;
-    }
-  }
-  var waiting = todo.filter(function (p) { return !done.has(p.id || p.key); });
-  var batch = waiting.slice(0, MAX_PEOPLE);
-  console.warn("Nudging " + batch.length + " people (" + waiting.length + " not done yet, " + (todo.length - waiting.length) + " done before).");
-
-  var n = { nudged: 0, had: 0, missing: [], failed: [] }, next = 0, started = Date.now();
-  var worker = async function () {
-    while (next < batch.length && !STOP_NUDGE) {
-      var p = batch[next++];
-      try {
-        if (!p.id) { // pasted entry: look the person up, skip them if they already have access
-          var k = p.key.replace(/'/g, "''");
-          var f = /^[0-9a-f-]{36}$/.test(k) ? "azureactivedirectoryobjectid eq " + k : "internalemailaddress eq '" + k + "' or domainname eq '" + k + "'";
-          var u = (await get("systemusers?" + USER + "&$filter=" + encodeURIComponent(f))).value[0];
-          if (!u) { n.missing.push(p.key); continue; }
-          if (hasAccess(u)) { n.had++; done.add(p.key); continue; }
-          p.id = u.systemuserid; p.aad = u.azureactivedirectoryobjectid; p.key = u.fullname + " <" + p.key + ">";
-        }
-        var err = await nudge(p.id, p.aad, cr.edm_srochangerequestid);
-        if (err) n.failed.push(p.key + ": " + err); else n.nudged++;
-        done.add(lines.length ? p.key.replace(/^.*<|>$/g, "") : p.id);
-      } catch (e) { n.failed.push(p.key + ": " + e.message); }
-      var c = n.nudged + n.had + n.missing.length + n.failed.length;
-      if (c % 100 === 0) { saveDone(); console.warn(c + " of " + batch.length + " in " + Math.round((Date.now() - started) / 60000) + " min"); }
-    }
-  };
-  await Promise.all(Array.from({ length: PARALLEL }, worker));
-  saveDone();
-  var left = waiting.length - (n.nudged + n.had + n.missing.length + n.failed.length);
-  out = [
-    (STOP_NUDGE ? "Stopped. " : "") + "Nudged " + n.nudged + ", already had access " + n.had + ", not in Dataverse " + n.missing.length +
-      ", failed " + n.failed.length + ", in " + Math.round((Date.now() - started) / 60000) + " min.",
-    left > 0 ? left + " people still to do: paste the script again to carry on." : "Nobody left to do.",
-    "Access shows up about 10 minutes after the nudge."
-  ].concat(n.missing.length ? ["Not in Dataverse (no user record, so the nudge can't help): " + n.missing.join(", ")] : [])
-   .concat(n.failed.slice(0, 50));
-} catch (e) {
-  out = "Script failed: " + e.message;
-}
+  // The lock stops two copies running at once.
+  out = await navigator.locks.request("edm-nudge", { ifAvailable: true }, function (lock) {
+    return lock ? main() : ["Already running in this browser."];
+  });
+} catch (e) { out = ["Script failed: " + e.message]; }
 out;
