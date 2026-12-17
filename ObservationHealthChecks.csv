@@ -1,0 +1,5 @@
+Health Check Name,Check Number,Health Check Type,Detection Mode,Description,Enabled,Report Only,Resolution Days,Max New Per Run
+"Vacant Data Roles",1,"DRR","State","An in-scope DRR has no active Data Owner, Data Steward or Data Custodian (Custodian for TMA and BMT). One observation per DRR per vacant role.",No,Yes,60,1000
+"Conflicting Roles",2,"DRR","State","The same person holds conflicting roles on one DRR. TMA: any two of Owner, Steward, Custodian. BMT: Owner with Steward or Owner with Custodian. One observation per DRR per person.",No,Yes,60,1000
+"Inactive Employee",3,"DRR","Event","A role holder left CIBC and the role review removed them. One observation per DRR per vacated role.",No,Yes,60,1000
+"Role Change",4,"DRR","Event","A role holder changed SBU, or changed manager and title together. One observation per DRR per person.",No,Yes,60,1000
